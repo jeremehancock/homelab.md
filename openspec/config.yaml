@@ -31,13 +31,6 @@ context: |
       source (buildSharedRenderSource). A shared function that calls a new
       helper needs that helper added to the list too.
 
-  Known problems, not intended behaviour:
-    - A Notes line starting with "# " is read as the start of a new entry when
-      homelab.md is imported, so the entry splits in two. The JSON backup is
-      not affected.
-    - Deleting an entry doesn't turn on the unsaved-changes dot, because the
-      dot only looks at when the remaining entries were last updated.
-
   Never read or commit homelab.md, homelab.json, homelab.csv or homelab.html
   from the repo folder. They are git-ignored because they can hold the
   owner's real inventory. Use homelab-demo.md or made-up entries for testing.
