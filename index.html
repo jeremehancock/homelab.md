@@ -2440,6 +2440,41 @@ function deviceToMarkdown(d, allDevices) {
   return md;
 }
 
+// Split a homelab.md file into one piece of text per entry. Outside Notes, any
+// "# " line starts an entry. Inside Notes it could just be a heading the user
+// wrote, so it only starts an entry when the line before it is an entry's
+// "*Created: …*" footer, or the line after it is an entry field (which covers
+// hand-written entries with no footer). Blank lines in between are ignored.
+function splitMarkdownEntries(text) {
+  // Files saved with Windows line endings: convert, so later checks for "\n" work.
+  if (!/(^|[^\r])\n/.test(text)) text = text.replace(/\r\n/g, '\n');
+
+  const footerLine = /^\*Created:.*\| Updated:.*\*\s*$/;
+  const fieldLine = /^-\s+\*\*(Type|Tags|IP Address|System|OS \/ Firmware|OS|CPU|RAM|GPU|Private|Notes Private|Storage|Location|Host|Power Source):\*\*/i;
+  const lines = text.split('\n');
+  const nearestText = (i, step) => {
+    do { i += step; } while (i >= 0 && i < lines.length && !lines[i].trim());
+    return lines[i] || '';
+  };
+
+  const sections = [];
+  let current = [], inNotes = false;
+  lines.forEach((line, i) => {
+    const startsEntry = /^# [^#]/.test(line)
+      && (!inNotes || footerLine.test(nearestText(i, -1)) || fieldLine.test(nearestText(i, 1)));
+    if (startsEntry) {
+      sections.push(current.join('\n'));
+      current = [];
+      inNotes = false;
+    } else if (/^## Notes\s*$/.test(line)) {
+      inNotes = true;
+    }
+    current.push(line);
+  });
+  sections.push(current.join('\n'));
+  return sections.filter(s => s.trim());
+}
+
 function markdownToDevice(md) {
   const device = { id: generateId(), createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), services: [], storage: [] };
 
@@ -2455,6 +2490,15 @@ function markdownToDevice(md) {
   } else {
     const f = md.match(/\*Created:[^\n]*\*/);
     if (f) footer = f[0];
+  }
+
+  // Notes are always the last part of an entry. Take them off before reading
+  // anything else, so text in them that looks like a field, a "## Services"
+  // list or a "## Storage" table isn't read as the entry's own data.
+  const notesMatch = body.match(/^## Notes[ \t]*\r?$/m);
+  if (notesMatch) {
+    device.notes = body.slice(notesMatch.index + notesMatch[0].length).trim();
+    body = body.slice(0, notesMatch.index);
   }
 
   const nameMatch = body.match(/^#\s+(.+)$/m);
@@ -2526,11 +2570,6 @@ function markdownToDevice(md) {
         .map(s => ({ name: s, port: '', notes: '', url: '' }));
     }
   }
-
-  // Notes run from "## Notes" to the end of the body (the footer is already
-  // stripped), so a "---" rule inside the notes is preserved intact.
-  const notesMatch = body.match(/## Notes\s*\n([\s\S]*)$/);
-  if (notesMatch) device.notes = notesMatch[1].trim();
 
   const meta = footer || md;
   const idMatch = meta.match(/ID:\s*([a-z0-9]+)/);
@@ -3081,8 +3120,7 @@ function handleImport(event) {
       }
       if (handledAsJson) return;
 
-      const sections = text.split(/(?=^# [^#])/m).filter(s => s.trim());
-      sections.forEach(section => {
+      splitMarkdownEntries(text).forEach(section => {
         if (section.startsWith('# Homelab Inventory')) return;
         const device = markdownToDevice(section);
         if (device.name) devices.push(device);
@@ -3108,7 +3146,7 @@ function handleImport(event) {
         delete d._powerName;
       });
       saveDevices(devices);
-      markExported();
+      markExported(devices.map(d => d.id));
       refresh();
       toast(`Imported ${devices.length} ${devices.length === 1 ? 'entry' : 'entries'}`);
     };
@@ -3183,17 +3221,48 @@ document.getElementById('detailPanel').addEventListener('click', (e) => {
 
 // --- Unsaved-since-last-export indicator ---
 const LAST_EXPORT_KEY = 'homelab_last_export';
+// IDs of the entries in the last save or import. A deleted entry leaves nothing
+// behind in the inventory, so comparing against this list is how it's noticed.
+const LAST_EXPORT_IDS_KEY = 'homelab_last_export_ids';
 
-function markExported() {
-  localStorage.setItem(LAST_EXPORT_KEY, new Date().toISOString());
+function storeExportedIds(ids) {
+  localStorage.setItem(LAST_EXPORT_IDS_KEY, JSON.stringify(ids));
+}
+
+function loadExportedIds() {
+  try {
+    const ids = JSON.parse(localStorage.getItem(LAST_EXPORT_IDS_KEY));
+    return Array.isArray(ids) ? ids : null;
+  } catch { return null; }
+}
+
+// ids and at: which entries were written or imported, and when they were read.
+// They're passed in because the inventory can change while a save is running.
+function markExported(ids, at) {
+  localStorage.setItem(LAST_EXPORT_KEY, at || new Date().toISOString());
+  storeExportedIds(ids);
   updateExportIndicator();
+}
+
+// The last save may have been made by a version that didn't keep the ID list.
+// Fill it in with the entries that already existed then, so that deleting one
+// of them is noticed.
+function initExportedIds() {
+  const lastExport = localStorage.getItem(LAST_EXPORT_KEY);
+  if (!lastExport || loadExportedIds()) return;
+  storeExportedIds(loadDevices().filter(d => !(d.createdAt > lastExport)).map(d => d.id));
 }
 
 function hasUnsavedChanges() {
   const devices = loadDevices();
-  if (!devices.length) return false;
   const lastExport = localStorage.getItem(LAST_EXPORT_KEY);
-  if (!lastExport) return true;
+  if (!lastExport) return devices.length > 0;
+  const exportedIds = loadExportedIds();
+  if (exportedIds) {
+    const currentIds = new Set(devices.map(d => d.id));
+    const savedIds = new Set(exportedIds);
+    if (currentIds.size !== savedIds.size || exportedIds.some(id => !currentIds.has(id))) return true;
+  }
   return devices.some(d => d.updatedAt && d.updatedAt > lastExport);
 }
 
@@ -3276,10 +3345,12 @@ async function saveToFile(forcePicker) {
   const devices = loadDevices();
   if (!devices.length) { toast('No entries to save', 'error'); return; }
   const content = buildFullMarkdown(devices);
+  const savedIds = devices.map(d => d.id);
+  const savedAt = new Date().toISOString();
 
   if (!fsaSupported) {
     downloadFile('homelab.md', content, () => {
-      markExported();
+      markExported(savedIds, savedAt);
       toast(`Saved ${devices.length} ${devices.length === 1 ? 'entry' : 'entries'}`);
     });
     return;
@@ -3298,7 +3369,7 @@ async function saveToFile(forcePicker) {
     await writable.close();
     fileHandle = handle;
     await idbSetHandle(fileHandle);
-    markExported();
+    markExported(savedIds, savedAt);
     updateSaveButton();
     toast(`Saved to ${fileHandle.name}`);
   } catch (err) {
@@ -3518,6 +3589,7 @@ document.addEventListener('keydown', (e) => {
 });
 
 applyViewUI();
+initExportedIds();
 refresh();
 restoreFileHandle();
 </script>
